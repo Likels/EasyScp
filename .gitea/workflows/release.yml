@@ -43,7 +43,7 @@ jobs:
           tar -C release -czf "${STAGE}.tar.gz" "$(basename "$STAGE")"
 
       - name: Upload package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v3
         with:
           name: AndroidMirror-linux-x86_64
           path: release/*.tar.gz
