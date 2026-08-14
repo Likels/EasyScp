@@ -1,0 +1,50 @@
+name: Build Linux package
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install PyInstaller
+        run: python3 -m pip install --user pyinstaller
+
+      - name: Prepare scrcpy runtime
+        run: python3 scripts/prepare_scrcpy.py --force
+
+      - name: Build Linux executable
+        run: |
+          python3 -m PyInstaller \
+            --noconfirm \
+            --clean \
+            --onefile \
+            --windowed \
+            --name AndroidMirror \
+            --add-data "tools:tools" \
+            app.py
+
+      - name: Package release
+        run: |
+          mkdir -p release
+          VERSION="$(git describe --tags --always --dirty 2>/dev/null | sed 's/^v//')"
+          ARCH="$(python3 -c 'import platform; print("arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64")')"
+          STAGE="release/AndroidMirror-linux-${ARCH}-${VERSION}"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          cp dist/AndroidMirror "$STAGE/"
+          cp README.md "$STAGE/"
+          tar -C release -czf "${STAGE}.tar.gz" "$(basename "$STAGE")"
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: AndroidMirror-linux-x86_64
+          path: release/*.tar.gz
+          if-no-files-found: error
