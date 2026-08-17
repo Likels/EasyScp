@@ -35,7 +35,6 @@ else:
 CONFIG_PATH = Path.home() / ".android_mirror_config.json"
 DEFAULT_SAVE_DIR = str(Path.home() / "AndroidMirror")
 DEFAULT_HOTKEY = "Ctrl+Shift+S"
-ALL_DISPLAYS_LABEL = "全部屏幕"
 
 DEFAULT_CONFIG = {
     "screenshot_hotkey": DEFAULT_HOTKEY,
@@ -89,6 +88,52 @@ _SPECIAL_KEYS = {
     "print": "Print",
 }
 
+# Modifier keysyms that should not be treated as a standalone hotkey key.
+_MODIFIER_KEYSYMS = {
+    "Control_L", "Control_R", "Shift_L", "Shift_R",
+    "Alt_L", "Alt_R", "Meta_L", "Meta_R", "Super_L", "Super_R",
+    "Caps_Lock", "Num_Lock", "Scroll_Lock",
+}
+
+# Tk event.state modifier bitmasks.
+_SHIFT_MASK = 0x0001
+_CONTROL_MASK = 0x0004
+_ALT_MASK = 0x0008
+_SUPER_MASK = 0x0040
+
+# Platform-friendly label for the Super/Win/Cmd modifier.
+_SUPER_LABEL = {"win32": "Win", "darwin": "Cmd"}.get(sys.platform, "Super")
+
+# Keysym -> human-readable display name (kept round-trippable through normalize_hotkey).
+_KEYSYM_DISPLAY = {
+    "Return": "Enter",
+    "space": "Space",
+    "Escape": "Esc",
+    "BackSpace": "Backspace",
+    "Prior": "PageUp",
+    "Next": "PageDown",
+    "Tab": "Tab",
+    "Delete": "Delete",
+    "Insert": "Insert",
+    "Home": "Home",
+    "End": "End",
+    "Up": "Up", "Down": "Down", "Left": "Left", "Right": "Right",
+    "Print": "Print",
+}
+
+# Shifted punctuation keysym -> the base key, so "Ctrl+Shift+1" reads naturally
+# instead of "Ctrl+Shift+exclam".
+_SHIFT_SYMBOLS = {
+    "exclam": "1", "at": "2", "numbersign": "3", "dollar": "4",
+    "percent": "5", "asciicircum": "6", "ampersand": "7",
+    "asterisk": "8", "parenleft": "9", "parenright": "0",
+    "underscore": "-", "plus": "=",
+    "braceleft": "[", "braceright": "]",
+    "bar": "\\", "colon": ";", "quotedbl": "'",
+    "less": ",", "greater": ".", "question": "/",
+    "asciitilde": "`",
+}
+
 
 def normalize_key(key: str) -> str:
     """Map a key token to its Tk event name (single chars lowercased)."""
@@ -120,32 +165,60 @@ def normalize_hotkey(text: str) -> str:
     return "<" + "-".join([*modifiers, normalize_key(key)]) + ">"
 
 
+def _keysym_to_display(keysym: str, shifted: bool = False) -> str:
+    """Convert a Tk keysym to a human-readable key label."""
+    if not keysym:
+        return ""
+    if shifted and keysym in _SHIFT_SYMBOLS:
+        return _SHIFT_SYMBOLS[keysym]
+    if len(keysym) == 1:
+        return keysym.upper()
+    return _KEYSYM_DISPLAY.get(keysym, keysym)
+
+
+def hotkey_from_event(state: int, keysym: str) -> str:
+    """Convert a Tk KeyPress event into a human-readable hotkey like 'Ctrl+Shift+S'.
+
+    Returns an empty string when the event is a bare modifier key (Shift alone, etc.)
+    or otherwise unusable, so callers can keep waiting for a real key.
+    """
+    if not keysym or keysym in _MODIFIER_KEYSYMS:
+        return ""
+    modifiers: list[str] = []
+    if state & _CONTROL_MASK:
+        modifiers.append("Ctrl")
+    if state & _SHIFT_MASK:
+        modifiers.append("Shift")
+    if state & _ALT_MASK:
+        modifiers.append("Alt")
+    if state & _SUPER_MASK:
+        modifiers.append(_SUPER_LABEL)
+    key = _keysym_to_display(keysym, shifted=bool(state & _SHIFT_MASK))
+    if not key:
+        return ""
+    return "+".join([*modifiers, key])
+
+
 def safe_device_name(device: Device) -> str:
     return re.sub(r'[<>:"/\\|?*]', "_", device.display_name).strip() or "android-device"
 
 
-def build_display_labels(displays: list[Display]) -> tuple[list[str], dict[str, int]]:
-    labels = [ALL_DISPLAYS_LABEL]
-    label_map: dict[str, int] = {}
-    for display in displays:
-        label = f"屏幕 {display.display_id} · {display.width}×{display.height}"
-        label_map[label] = display.display_id
-        labels.append(label)
-    return labels, label_map
+def display_label(display: Display) -> str:
+    label = f"屏幕 {display.display_id} · {display.width}×{display.height}"
+    if display.is_virtual:
+        label += " · 虚拟屏"
+    return label
 
 
 def resolve_displays(
-    displays: list[Display], choice: str, label_map: dict[str, int] | None = None
+    displays: list[Display], selected_ids: set[int] | None = None
 ) -> list[Display]:
+    """Return the displays whose ids are selected; None/omitted means all."""
     if not displays:
         return []
-    if not choice or choice == ALL_DISPLAYS_LABEL:
+    if selected_ids is None:
         return list(displays)
-    label_map = label_map or {}
-    display_id = label_map.get(choice)
-    if display_id is None:
-        return list(displays)
-    return [display for display in displays if display.display_id == display_id]
+    return [display for display in displays if display.display_id in selected_ids]
 
 
 def build_output_name(
@@ -184,7 +257,7 @@ class AndroidMirrorApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("Android Mirror")
-        self.geometry("980x680")
+        self.geometry("980x860")
         self.minsize(900, 600)
         self.configure(bg=self.BG)
         self.runtime = ScrcpyRuntime(APP_DIR)
@@ -204,7 +277,7 @@ class AndroidMirrorApp(tk.Tk):
         self.refreshing = False
         self.config = load_config()
         self._hotkey_sequence = ""
-        self._display_label_map: dict[str, int] = {}
+        self.display_vars: dict[int, tk.BooleanVar] = {}
         self._display_loading: set[str] = set()
         self._configure_styles()
         self._build_ui()
@@ -329,17 +402,13 @@ class AndroidMirrorApp(tk.Tk):
         )
         ttk.Label(settings, text="截图快捷键", background=self.PANEL).grid(row=1, column=0, sticky="w")
         self.hotkey_var = tk.StringVar(value=self.config.get("screenshot_hotkey", DEFAULT_HOTKEY))
-        self.hotkey_entry = tk.Entry(settings, textvariable=self.hotkey_var, bg=self.PANEL_2, fg=self.TEXT,
-                                      insertbackground=self.TEXT, relief="flat", font=(UI_FONT, 10), width=16)
-        self.hotkey_entry.grid(row=1, column=1, sticky="w", ipady=6, padx=(7, 6))
-        self.hotkey_entry.bind("<Return>", lambda _event: self._apply_hotkey())
-        ttk.Button(settings, text="应用", command=self._apply_hotkey).grid(row=1, column=2, sticky="w")
+        self.hotkey_button = ttk.Button(settings, textvariable=self.hotkey_var, command=self._record_hotkey,
+                                         width=20)
+        self.hotkey_button.grid(row=1, column=1, columnspan=2, sticky="w", padx=(7, 0))
 
         ttk.Label(settings, text="屏幕", background=self.PANEL).grid(row=2, column=0, sticky="w", pady=(10, 0))
-        self.display_var = tk.StringVar(value=ALL_DISPLAYS_LABEL)
-        self.display_combo = ttk.Combobox(settings, textvariable=self.display_var, state="readonly",
-                                          width=26, values=(ALL_DISPLAYS_LABEL,))
-        self.display_combo.grid(row=2, column=1, columnspan=2, sticky="w", padx=(7, 0), pady=(10, 0))
+        self.display_frame = ttk.Frame(settings, style="Panel.TFrame")
+        self.display_frame.grid(row=2, column=1, columnspan=3, sticky="w", padx=(7, 0), pady=(10, 0))
 
         save_dir = self.config.get("save_dir", "").strip() or DEFAULT_SAVE_DIR
         ttk.Label(settings, text="存放路径", background=self.PANEL).grid(row=3, column=0, sticky="w", pady=(10, 0))
@@ -417,12 +486,47 @@ class AndroidMirrorApp(tk.Tk):
             self.bind_all(sequence, lambda _event: self._on_hotkey_screenshot())
         return sequence
 
-    def _apply_hotkey(self) -> None:
-        text = self.hotkey_var.get().strip()
+    def _record_hotkey(self) -> None:
+        dialog = tk.Toplevel(self)
+        dialog.title("设置截图快捷键")
+        dialog.configure(bg=self.BG)
+        dialog.resizable(False, False)
+        dialog.transient(self)
+        body = ttk.Frame(dialog, padding=(32, 26))
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="请按下想要的快捷键组合", style="Title.TLabel").pack()
+        ttk.Label(body, text="例如 Ctrl+Shift+S，按 Esc 取消", style="Muted.TLabel").pack(pady=(6, 0))
+        dialog.update_idletasks()
+        x = self.winfo_rootx() + (self.winfo_width() - dialog.winfo_width()) // 2
+        y = self.winfo_rooty() + (self.winfo_height() - dialog.winfo_height()) // 2
+        dialog.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        result: dict[str, str | None] = {"text": None}
+
+        def on_key(event: tk.Event) -> None:
+            if event.keysym == "Escape":
+                dialog.destroy()
+                return
+            text = hotkey_from_event(int(event.state or 0), event.keysym)
+            if text:
+                result["text"] = text
+                dialog.destroy()
+
+        dialog.bind("<KeyPress>", on_key)
+        dialog.grab_set()
+        dialog.focus_force()
+        self.wait_window(dialog)
+        if result["text"]:
+            self._set_hotkey(result["text"])
+
+    def _set_hotkey(self, text: str) -> None:
+        text = (text or "").strip()
+        if not text:
+            return
         sequence = self._bind_hotkey(text)
         if not sequence:
-            self.status_var.set("快捷键格式无效，请重新输入")
+            self.status_var.set("快捷键无效，请重试")
             return
+        self.hotkey_var.set(text)
         self._persist_config()
         self.status_var.set(f"截图快捷键已设为 {text}")
 
@@ -456,26 +560,36 @@ class AndroidMirrorApp(tk.Tk):
         if not serial:
             return
         if serial in self.display_cache:
-            self._populate_display_combo(self.display_cache[serial])
+            self._populate_display_checkboxes(self.display_cache[serial])
         else:
-            self._reset_display_combo()
+            self._reset_display_checkboxes()
             self._load_display_options(serial)
 
-    def _reset_display_combo(self) -> None:
-        self._display_label_map = {}
-        self.display_combo.configure(values=(ALL_DISPLAYS_LABEL,))
-        self.display_var.set(ALL_DISPLAYS_LABEL)
+    def _clear_display_checkboxes(self) -> None:
+        for child in self.display_frame.winfo_children():
+            child.destroy()
 
-    def _populate_display_combo(self, displays: list[Display]) -> None:
-        labels, label_map = build_display_labels(displays)
-        self._display_label_map = label_map
-        current = self.display_var.get()
-        self.display_combo.configure(values=tuple(labels))
-        if current not in labels:
-            self.display_var.set(ALL_DISPLAYS_LABEL)
+    def _reset_display_checkboxes(self) -> None:
+        self._clear_display_checkboxes()
+        self.display_vars = {}
+        ttk.Label(self.display_frame, text="读取显示屏中...", style="Muted.TLabel").pack(side="left")
+
+    def _populate_display_checkboxes(self, displays: list[Display]) -> None:
+        self._clear_display_checkboxes()
+        present = {display.display_id for display in displays}
+        self.display_vars = {did: var for did, var in self.display_vars.items() if did in present}
+        for display in displays:
+            var = self.display_vars.get(display.display_id)
+            if var is None:
+                var = tk.BooleanVar(value=True)
+                self.display_vars[display.display_id] = var
+            ttk.Checkbutton(
+                self.display_frame, text=display_label(display), variable=var
+            ).pack(side="left", padx=(0, 14))
 
     def _resolve_displays(self, displays: list[Display]) -> list[Display]:
-        return resolve_displays(displays, self.display_var.get(), self._display_label_map)
+        selected = {display_id for display_id, var in self.display_vars.items() if var.get()}
+        return resolve_displays(displays, selected)
 
     def _load_display_options(self, serial: str) -> None:
         if serial in self.display_cache or serial in self._display_loading:
@@ -817,7 +931,7 @@ class AndroidMirrorApp(tk.Tk):
             self._load_displays(serial, "screenshot_displays")
 
     def _begin_screenshot(self, serial: str, displays: list[Display]) -> None:
-        self._populate_display_combo(displays)
+        self._populate_display_checkboxes(displays)
         selected = self._resolve_displays(displays)
         if not selected:
             self._show_error(MirrorError("没有可用显示屏"))
@@ -857,7 +971,7 @@ class AndroidMirrorApp(tk.Tk):
             self._load_displays(serial, "recording_displays")
 
     def _begin_recording(self, serial: str, displays: list[Display]) -> None:
-        self._populate_display_combo(displays)
+        self._populate_display_checkboxes(displays)
         selected = self._resolve_displays(displays)
         if not selected:
             self._show_error(MirrorError("没有可用显示屏"))
@@ -955,20 +1069,20 @@ class AndroidMirrorApp(tk.Tk):
                     serial = self._selected_serial()
                     if serial:
                         self.display_cache[serial] = payload  # type: ignore[assignment]
-                        self._populate_display_combo(payload)  # type: ignore[arg-type]
+                        self._populate_display_checkboxes(payload)  # type: ignore[arg-type]
                         self._begin_screenshot(serial, payload)  # type: ignore[arg-type]
                 elif name == "recording_displays":
                     serial = self._selected_serial()
                     if serial:
                         self.display_cache[serial] = payload  # type: ignore[assignment]
-                        self._populate_display_combo(payload)  # type: ignore[arg-type]
+                        self._populate_display_checkboxes(payload)  # type: ignore[arg-type]
                         self._begin_recording(serial, payload)  # type: ignore[arg-type]
                 elif name == "display_options":
                     serial, displays = payload  # type: ignore[misc]
                     self._display_loading.discard(serial)
                     if serial == self._selected_serial() and displays:
                         self.display_cache[serial] = displays
-                        self._populate_display_combo(displays)
+                        self._populate_display_checkboxes(displays)
                 elif name == "multi_displays":
                     self._open_multi_window(payload)  # type: ignore[arg-type]
                 elif name == "multi_frame":

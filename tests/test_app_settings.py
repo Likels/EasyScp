@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import app
-from app import ALL_DISPLAYS_LABEL, AndroidMirrorApp
+from app import AndroidMirrorApp
 from mirror_core import Device, Display
 
 
@@ -34,6 +34,52 @@ class HotkeyNormalizationTests(unittest.TestCase):
 
     def test_single_key_without_modifier(self) -> None:
         self.assertEqual("<F12>", app.normalize_hotkey("F12"))
+
+
+class HotkeyEventConversionTests(unittest.TestCase):
+    _SHIFT, _CTRL, _ALT, _SUPER = 0x0001, 0x0004, 0x0008, 0x0040
+
+    def test_ctrl_letter(self) -> None:
+        self.assertEqual("Ctrl+S", app.hotkey_from_event(self._CTRL, "s"))
+
+    def test_ctrl_shift_letter(self) -> None:
+        self.assertEqual("Ctrl+Shift+S", app.hotkey_from_event(self._CTRL | self._SHIFT, "S"))
+
+    def test_function_key_without_modifier(self) -> None:
+        self.assertEqual("F12", app.hotkey_from_event(0, "F12"))
+
+    def test_bare_modifier_is_ignored(self) -> None:
+        self.assertEqual("", app.hotkey_from_event(0, "Control_L"))
+        self.assertEqual("", app.hotkey_from_event(self._SHIFT, "Shift_L"))
+
+    def test_special_key_display_name(self) -> None:
+        self.assertEqual("Ctrl+Enter", app.hotkey_from_event(self._CTRL, "Return"))
+
+    def test_shifted_symbol_maps_to_base_key(self) -> None:
+        self.assertEqual("Ctrl+Shift+1", app.hotkey_from_event(self._CTRL | self._SHIFT, "exclam"))
+
+    def test_alt_key(self) -> None:
+        self.assertEqual("Alt+P", app.hotkey_from_event(self._ALT, "p"))
+
+    def test_super_key_uses_platform_label(self) -> None:
+        self.assertEqual(app._SUPER_LABEL + "+X", app.hotkey_from_event(self._SUPER, "x"))
+
+    def test_escape_key(self) -> None:
+        self.assertEqual("Esc", app.hotkey_from_event(0, "Escape"))
+
+    def test_empty_keysym_returns_empty(self) -> None:
+        self.assertEqual("", app.hotkey_from_event(0, ""))
+
+    def test_produced_hotkey_round_trips_through_normalize(self) -> None:
+        for state, keysym in [
+            (self._CTRL, "s"),
+            (self._CTRL | self._SHIFT, "S"),
+            (self._CTRL, "Return"),
+            (self._ALT, "p"),
+        ]:
+            text = app.hotkey_from_event(state, keysym)
+            self.assertTrue(text)
+            self.assertTrue(app.normalize_hotkey(text).startswith("<"), text)
 
 
 class ConfigTests(unittest.TestCase):
@@ -71,32 +117,28 @@ class DisplaySelectionTests(unittest.TestCase):
             Display(0, "main", 1920, 720),
             Display(130, "cluster", 1920, 720),
         ]
-        _, self.label_map = app.build_display_labels(self.displays)
 
-    def test_build_labels_starts_with_all(self) -> None:
-        labels, label_map = app.build_display_labels(self.displays)
-        self.assertEqual(ALL_DISPLAYS_LABEL, labels[0])
-        self.assertEqual(3, len(labels))
-        self.assertEqual(130, label_map["屏幕 130 · 1920×720"])
+    def test_display_label_formats_id_and_resolution(self) -> None:
+        self.assertEqual("屏幕 0 · 1920×720", app.display_label(self.displays[0]))
 
-    def test_resolve_all_screens(self) -> None:
-        result = app.resolve_displays(self.displays, ALL_DISPLAYS_LABEL, self.label_map)
+    def test_display_label_adds_virtual_marker(self) -> None:
+        virtual = Display(130, "cluster", 1920, 720, is_virtual=True)
+        self.assertEqual("屏幕 130 · 1920×720 · 虚拟屏", app.display_label(virtual))
+
+    def test_resolve_defaults_to_all_when_none(self) -> None:
+        result = app.resolve_displays(self.displays)
         self.assertEqual([0, 130], [d.display_id for d in result])
 
-    def test_resolve_empty_choice_defaults_to_all(self) -> None:
-        result = app.resolve_displays(self.displays, "", self.label_map)
-        self.assertEqual([0, 130], [d.display_id for d in result])
-
-    def test_resolve_single_screen(self) -> None:
-        result = app.resolve_displays(self.displays, "屏幕 130 · 1920×720", self.label_map)
+    def test_resolve_filters_to_selected_ids(self) -> None:
+        result = app.resolve_displays(self.displays, {130})
         self.assertEqual([130], [d.display_id for d in result])
 
-    def test_resolve_unknown_choice_defaults_to_all(self) -> None:
-        result = app.resolve_displays(self.displays, "屏幕 999 · 1×1", self.label_map)
-        self.assertEqual([0, 130], [d.display_id for d in result])
+    def test_resolve_empty_selection_returns_empty(self) -> None:
+        self.assertEqual([], app.resolve_displays(self.displays, set()))
 
     def test_resolve_empty_displays(self) -> None:
-        self.assertEqual([], app.resolve_displays([], ALL_DISPLAYS_LABEL, self.label_map))
+        self.assertEqual([], app.resolve_displays([]))
+        self.assertEqual([], app.resolve_displays([], {0}))
 
 
 class OutputNameTests(unittest.TestCase):
@@ -166,14 +208,16 @@ class HotkeyBehaviorTests(unittest.TestCase):
         app_obj._on_hotkey_screenshot()
         app_obj.capture_screenshot.assert_called_once_with()
 
-    def test_resolve_displays_method_uses_combo_selection(self) -> None:
+    def test_resolve_displays_method_uses_checked_display_vars(self) -> None:
         app_obj = object.__new__(AndroidMirrorApp)
-        app_obj.display_var = Mock()
-        app_obj.display_var.get.return_value = "屏幕 130 · 1920×720"
-        app_obj._display_label_map = {"屏幕 130 · 1920×720": 130}
+        var0 = Mock()
+        var0.get.return_value = True
+        var130 = Mock()
+        var130.get.return_value = False
+        app_obj.display_vars = {0: var0, 130: var130}
         displays = [Display(0, "main", 1920, 720), Display(130, "cluster", 1920, 720)]
         result = app_obj._resolve_displays(displays)
-        self.assertEqual([130], [d.display_id for d in result])
+        self.assertEqual([0], [d.display_id for d in result])
 
 
 class BeginRecordingTests(unittest.TestCase):
@@ -185,7 +229,7 @@ class BeginRecordingTests(unittest.TestCase):
         app_obj.status_var = Mock()
         app_obj._sync_buttons = Mock()
         app_obj._show_error = Mock()
-        app_obj.display_combo = Mock()
+        app_obj._populate_display_checkboxes = Mock()
         app_obj.save_dir_var = Mock()
         app_obj.runtime = Mock()
         app_obj.runtime.start_recording.return_value = Mock()
@@ -193,9 +237,7 @@ class BeginRecordingTests(unittest.TestCase):
 
     def test_single_screen_selection_records_one_job(self) -> None:
         app_obj = self._make_app()
-        app_obj.display_var = Mock()
-        app_obj.display_var.get.return_value = "屏幕 130 · 1920×720"
-        app_obj._display_label_map = {"屏幕 130 · 1920×720": 130}
+        app_obj._resolve_displays = Mock(return_value=[Display(130, "cluster", 1920, 720)])
         displays = [Display(0, "main", 1920, 720), Display(130, "cluster", 1920, 720)]
         with tempfile.TemporaryDirectory() as tmp:
             app_obj.save_dir_var.get.return_value = tmp
@@ -212,9 +254,10 @@ class BeginRecordingTests(unittest.TestCase):
 
     def test_all_screens_records_multiple_jobs(self) -> None:
         app_obj = self._make_app()
-        app_obj.display_var = Mock()
-        app_obj.display_var.get.return_value = ALL_DISPLAYS_LABEL
-        app_obj._display_label_map = {}
+        app_obj._resolve_displays = Mock(return_value=[
+            Display(0, "main", 1920, 720),
+            Display(130, "cluster", 1920, 720),
+        ])
         displays = [Display(0, "main", 1920, 720), Display(130, "cluster", 1920, 720)]
         with tempfile.TemporaryDirectory() as tmp:
             app_obj.save_dir_var.get.return_value = tmp
