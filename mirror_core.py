@@ -176,9 +176,13 @@ class ScrcpyRuntime:
         )
 
     def install_latest(self, progress: Callable[[int, int], None] | None = None) -> Path:
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": "android-mirror"}
+        token = os.environ.get("GITHUB_TOKEN")
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         request = urllib.request.Request(
             GITHUB_LATEST_RELEASE,
-            headers={"Accept": "application/vnd.github+json", "User-Agent": "android-mirror"},
+            headers=headers,
         )
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
