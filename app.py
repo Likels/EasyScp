@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import math
 import queue
 import re
@@ -29,6 +30,130 @@ elif sys.platform == "darwin":
 else:
     UI_FONT = "DejaVu Sans"
     UI_FONT_BOLD = "DejaVu Sans Bold"
+
+
+CONFIG_PATH = Path.home() / ".android_mirror_config.json"
+DEFAULT_SAVE_DIR = str(Path.home() / "AndroidMirror")
+DEFAULT_HOTKEY = "Ctrl+Shift+S"
+ALL_DISPLAYS_LABEL = "全部屏幕"
+
+DEFAULT_CONFIG = {
+    "screenshot_hotkey": DEFAULT_HOTKEY,
+    "save_dir": "",
+}
+
+
+def load_config() -> dict:
+    """Read persisted settings, falling back to defaults on any error."""
+    config = dict(DEFAULT_CONFIG)
+    try:
+        if CONFIG_PATH.exists():
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for key in DEFAULT_CONFIG:
+                    if key in data:
+                        config[key] = data[key]
+    except (OSError, ValueError):
+        pass
+    return config
+
+
+def save_config(config: dict) -> None:
+    try:
+        CONFIG_PATH.write_text(
+            json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except OSError:
+        pass
+
+
+_MODIFIER_MAP = {
+    "ctrl": "Control", "control": "Control",
+    "shift": "Shift",
+    "alt": "Alt", "option": "Alt",
+    "meta": "Meta", "cmd": "Meta", "command": "Meta",
+    "win": "Super", "super": "Super",
+}
+
+_SPECIAL_KEYS = {
+    "space": "space",
+    "return": "Return", "enter": "Return",
+    "tab": "Tab",
+    "escape": "Escape", "esc": "Escape",
+    "backspace": "BackSpace",
+    "delete": "Delete",
+    "insert": "Insert",
+    "home": "Home", "end": "End",
+    "pageup": "Prior", "pagedown": "Next",
+    "up": "Up", "down": "Down", "left": "Left", "right": "Right",
+    "print": "Print",
+}
+
+
+def normalize_key(key: str) -> str:
+    """Map a key token to its Tk event name (single chars lowercased)."""
+    if len(key) == 1:
+        return key.lower()
+    lower = key.lower()
+    if lower in _SPECIAL_KEYS:
+        return _SPECIAL_KEYS[lower]
+    match = re.fullmatch(r"f(\d{1,2})", lower)
+    if match:
+        return "F" + match.group(1)
+    return key
+
+
+def normalize_hotkey(text: str) -> str:
+    """Convert a human-readable hotkey like 'Ctrl+Shift+S' to a Tk bind sequence."""
+    text = (text or "").strip()
+    if not text:
+        return ""
+    parts = [part for part in text.replace(" ", "").split("+") if part]
+    if not parts:
+        return ""
+    key = parts[-1]
+    modifiers: list[str] = []
+    for modifier in parts[:-1]:
+        normalized = _MODIFIER_MAP.get(modifier.lower())
+        if normalized and normalized not in modifiers:
+            modifiers.append(normalized)
+    return "<" + "-".join([*modifiers, normalize_key(key)]) + ">"
+
+
+def safe_device_name(device: Device) -> str:
+    return re.sub(r'[<>:"/\\|?*]', "_", device.display_name).strip() or "android-device"
+
+
+def build_display_labels(displays: list[Display]) -> tuple[list[str], dict[str, int]]:
+    labels = [ALL_DISPLAYS_LABEL]
+    label_map: dict[str, int] = {}
+    for display in displays:
+        label = f"屏幕 {display.display_id} · {display.width}×{display.height}"
+        label_map[label] = display.display_id
+        labels.append(label)
+    return labels, label_map
+
+
+def resolve_displays(
+    displays: list[Display], choice: str, label_map: dict[str, int] | None = None
+) -> list[Display]:
+    if not displays:
+        return []
+    if not choice or choice == ALL_DISPLAYS_LABEL:
+        return list(displays)
+    label_map = label_map or {}
+    display_id = label_map.get(choice)
+    if display_id is None:
+        return list(displays)
+    return [display for display in displays if display.display_id == display_id]
+
+
+def build_output_name(
+    safe_name: str, display_id: int, stamp: str, suffix: str, include_display: bool
+) -> str:
+    if include_display:
+        return f"{safe_name}-display-{display_id}-{stamp}{suffix}"
+    return f"{safe_name}-{stamp}{suffix}"
 
 
 @dataclass
@@ -77,8 +202,13 @@ class AndroidMirrorApp(tk.Tk):
         self.multi_stop = threading.Event()
         self.installing = False
         self.refreshing = False
+        self.config = load_config()
+        self._hotkey_sequence = ""
+        self._display_label_map: dict[str, int] = {}
+        self._display_loading: set[str] = set()
         self._configure_styles()
         self._build_ui()
+        self._bind_hotkey(self.config.get("screenshot_hotkey", DEFAULT_HOTKEY))
         self.after(100, self._drain_events)
         self.after(1000, self._poll_recordings)
         self.after(400, self._initial_load)
@@ -153,7 +283,7 @@ class AndroidMirrorApp(tk.Tk):
         self.tree.column("connection", width=120, minwidth=100, anchor="center")
         self.tree.column("state", width=110, minwidth=90, anchor="center")
         self.tree.pack(fill="both", expand=True)
-        self.tree.bind("<<TreeviewSelect>>", lambda _event: self._sync_buttons())
+        self.tree.bind("<<TreeviewSelect>>", lambda _event: self._on_device_select())
         self.tree.bind("<Double-1>", lambda _event: self.start_mirror())
 
         controls = ttk.Frame(outer)
@@ -191,6 +321,34 @@ class AndroidMirrorApp(tk.Tk):
         ttk.Checkbutton(right, text="保持唤醒", variable=self.awake_var).grid(row=2, column=1, sticky="w", pady=(12, 0))
         ttk.Checkbutton(right, text="手机熄屏", variable=self.screen_off_var).grid(row=2, column=2, sticky="w", pady=(12, 0))
         ttk.Checkbutton(right, text="全屏", variable=self.fullscreen_var).grid(row=2, column=3, sticky="w", pady=(12, 0))
+
+        settings = ttk.Frame(outer, style="Panel.TFrame", padding=(16, 12))
+        settings.pack(fill="x", pady=(18, 0))
+        ttk.Label(settings, text="截图 / 录屏设置", style="Section.TLabel").grid(
+            row=0, column=0, columnspan=4, sticky="w", pady=(0, 10)
+        )
+        ttk.Label(settings, text="截图快捷键", background=self.PANEL).grid(row=1, column=0, sticky="w")
+        self.hotkey_var = tk.StringVar(value=self.config.get("screenshot_hotkey", DEFAULT_HOTKEY))
+        self.hotkey_entry = tk.Entry(settings, textvariable=self.hotkey_var, bg=self.PANEL_2, fg=self.TEXT,
+                                      insertbackground=self.TEXT, relief="flat", font=(UI_FONT, 10), width=16)
+        self.hotkey_entry.grid(row=1, column=1, sticky="w", ipady=6, padx=(7, 6))
+        self.hotkey_entry.bind("<Return>", lambda _event: self._apply_hotkey())
+        ttk.Button(settings, text="应用", command=self._apply_hotkey).grid(row=1, column=2, sticky="w")
+
+        ttk.Label(settings, text="屏幕", background=self.PANEL).grid(row=2, column=0, sticky="w", pady=(10, 0))
+        self.display_var = tk.StringVar(value=ALL_DISPLAYS_LABEL)
+        self.display_combo = ttk.Combobox(settings, textvariable=self.display_var, state="readonly",
+                                          width=26, values=(ALL_DISPLAYS_LABEL,))
+        self.display_combo.grid(row=2, column=1, columnspan=2, sticky="w", padx=(7, 0), pady=(10, 0))
+
+        save_dir = self.config.get("save_dir", "").strip() or DEFAULT_SAVE_DIR
+        ttk.Label(settings, text="存放路径", background=self.PANEL).grid(row=3, column=0, sticky="w", pady=(10, 0))
+        self.save_dir_var = tk.StringVar(value=save_dir)
+        self.save_dir_entry = tk.Entry(settings, textvariable=self.save_dir_var, bg=self.PANEL_2, fg=self.TEXT,
+                                       insertbackground=self.TEXT, relief="flat", font=(UI_FONT, 10), width=42)
+        self.save_dir_entry.grid(row=3, column=1, sticky="w", ipady=6, padx=(7, 6), pady=(10, 0))
+        self.save_dir_entry.bind("<FocusOut>", self._persist_config)
+        ttk.Button(settings, text="浏览...", command=self._browse_save_dir).grid(row=3, column=2, sticky="w", pady=(10, 0))
 
         action_row = ttk.Frame(outer)
         action_row.pack(fill="x", pady=(18, 0))
@@ -247,6 +405,92 @@ class AndroidMirrorApp(tk.Tk):
             state=key_state if not (recording and self.recordings[serial].finalizing) else "disabled",
         )
 
+    def _bind_hotkey(self, text: str) -> str:
+        sequence = normalize_hotkey(text)
+        if self._hotkey_sequence:
+            try:
+                self.unbind_all(self._hotkey_sequence)
+            except tk.TclError:
+                pass
+        self._hotkey_sequence = sequence
+        if sequence:
+            self.bind_all(sequence, lambda _event: self._on_hotkey_screenshot())
+        return sequence
+
+    def _apply_hotkey(self) -> None:
+        text = self.hotkey_var.get().strip()
+        sequence = self._bind_hotkey(text)
+        if not sequence:
+            self.status_var.set("快捷键格式无效，请重新输入")
+            return
+        self._persist_config()
+        self.status_var.set(f"截图快捷键已设为 {text}")
+
+    def _on_hotkey_screenshot(self, _event: object = None) -> None:
+        serial = self._selected_serial()
+        if not serial:
+            return
+        self.capture_screenshot()
+
+    def _persist_config(self, _event: object = None) -> None:
+        self.config["screenshot_hotkey"] = self.hotkey_var.get().strip()
+        self.config["save_dir"] = self.save_dir_var.get().strip()
+        save_config(self.config)
+
+    def _browse_save_dir(self) -> None:
+        initial = self.save_dir_var.get().strip() or str(Path.home())
+        target = filedialog.askdirectory(parent=self, title="选择截屏/录屏存放目录", initialdir=initial)
+        if not target:
+            return
+        self.save_dir_var.set(target)
+        self._persist_config()
+        self.status_var.set(f"存放路径已设为 {target}")
+
+    def _save_dir(self) -> Path:
+        value = self.save_dir_var.get().strip()
+        return Path(value) if value else Path(DEFAULT_SAVE_DIR)
+
+    def _on_device_select(self) -> None:
+        self._sync_buttons()
+        serial = self._selected_serial()
+        if not serial:
+            return
+        if serial in self.display_cache:
+            self._populate_display_combo(self.display_cache[serial])
+        else:
+            self._reset_display_combo()
+            self._load_display_options(serial)
+
+    def _reset_display_combo(self) -> None:
+        self._display_label_map = {}
+        self.display_combo.configure(values=(ALL_DISPLAYS_LABEL,))
+        self.display_var.set(ALL_DISPLAYS_LABEL)
+
+    def _populate_display_combo(self, displays: list[Display]) -> None:
+        labels, label_map = build_display_labels(displays)
+        self._display_label_map = label_map
+        current = self.display_var.get()
+        self.display_combo.configure(values=tuple(labels))
+        if current not in labels:
+            self.display_var.set(ALL_DISPLAYS_LABEL)
+
+    def _resolve_displays(self, displays: list[Display]) -> list[Display]:
+        return resolve_displays(displays, self.display_var.get(), self._display_label_map)
+
+    def _load_display_options(self, serial: str) -> None:
+        if serial in self.display_cache or serial in self._display_loading:
+            return
+        self._display_loading.add(serial)
+
+        def runner(s: str = serial) -> None:
+            try:
+                displays = self.runtime.list_displays(s)
+            except Exception:
+                displays = None
+            self.events.put(("display_options", (s, displays)))
+
+        threading.Thread(target=runner, daemon=True).start()
+
     def _run_thread(self, task: Callable[[], object], event_name: str) -> None:
         def runner() -> None:
             try:
@@ -300,6 +544,9 @@ class AndroidMirrorApp(tk.Tk):
             self.status_var.set("设备需要授权或已离线，请检查手机上的 USB 调试提示")
         else:
             self.status_var.set(f"已发现 {usable} 台可用设备")
+        current = self._selected_serial()
+        if current:
+            self._load_display_options(current)
         self._sync_buttons()
 
     def connect_wireless(self) -> None:
@@ -564,55 +811,35 @@ class AndroidMirrorApp(tk.Tk):
         if not serial or not device or device.state != "device":
             self.status_var.set("请选择一台可用设备")
             return
-        self._load_displays(serial, "screenshot_displays")
+        if serial in self.display_cache:
+            self._begin_screenshot(serial, self.display_cache[serial])
+        else:
+            self._load_displays(serial, "screenshot_displays")
 
     def _begin_screenshot(self, serial: str, displays: list[Display]) -> None:
-        def save(selected: list[Display]) -> None:
-            safe = re.sub(r'[<>:"/\\|?*]', "_", self.devices[serial].display_name).strip() or "android-device"
-            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-            all_screens = len(selected) > 1
-            target = filedialog.askdirectory(parent=self, title="选择全部屏幕截图保存目录") if all_screens else filedialog.asksaveasfilename(
-                parent=self, title="保存设备截图", initialfile=f"{safe}-display-{selected[0].display_id}-{stamp}.png",
-                defaultextension=".png", filetypes=(("PNG 图片", "*.png"), ("所有文件", "*.*")))
-            if not target:
-                return
-            self.status_var.set("正在获取设备截图...")
-            self._run_thread(lambda: self._save_screenshots(serial, selected, target, all_screens), "screenshots_saved")
-        self._choose_displays(serial, displays, save)
-
-    def _save_screenshots(self, serial: str, displays: list[Display], target: str, all_screens: bool) -> tuple[str, int]:
-        safe = re.sub(r'[<>:"/\\|?*]', "_", self.devices[serial].display_name).strip() or "android-device"
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        output_dir = Path(target) if all_screens else Path(target).parent
-        output_dir.mkdir(parents=True, exist_ok=True)
-        for display in displays:
-            path = output_dir / f"{safe}-display-{display.display_id}-{stamp}.png" if all_screens else Path(target)
-            path.write_bytes(self.runtime.screenshot(serial, display.display_id))
-        return str(output_dir if all_screens else Path(target)), len(displays)
-
-    def _choose_displays(self, serial: str, displays: list[Display], callback: Callable[[list[Display]], None]) -> None:
-        if not displays:
+        self._populate_display_combo(displays)
+        selected = self._resolve_displays(displays)
+        if not selected:
             self._show_error(MirrorError("没有可用显示屏"))
             return
-        dialog = tk.Toplevel(self)
-        dialog.title("选择车机屏幕")
-        dialog.configure(bg=self.PANEL)
-        dialog.transient(self)
-        dialog.grab_set()
-        ttk.Label(dialog, text="选择要处理的屏幕", style="Section.TLabel").pack(anchor="w", padx=20, pady=(18, 10))
-        choice = tk.StringVar(value="all")
-        tk.Radiobutton(dialog, text=f"全部屏幕（{len(displays)} 个）", variable=choice, value="all", bg=self.PANEL, fg=self.TEXT, selectcolor=self.PANEL_2, activebackground=self.PANEL, activeforeground=self.TEXT).pack(anchor="w", padx=20, pady=3)
+        safe = safe_device_name(self.devices[serial])
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        output_dir = self._save_dir()
+        all_screens = len(selected) > 1
+        self.status_var.set("正在获取设备截图...")
+        self._run_thread(
+            lambda: self._save_screenshots(serial, selected, output_dir, all_screens),
+            "screenshots_saved",
+        )
+
+    def _save_screenshots(self, serial: str, displays: list[Display], output_dir: Path, all_screens: bool) -> tuple[str, int]:
+        safe = safe_device_name(self.devices[serial])
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        output_dir.mkdir(parents=True, exist_ok=True)
         for display in displays:
-            label = f"屏幕 {display.display_id}  ·  {display.width}×{display.height}  ·  {display.name}"
-            tk.Radiobutton(dialog, text=label, variable=choice, value=str(display.display_id), bg=self.PANEL, fg=self.TEXT, selectcolor=self.PANEL_2, activebackground=self.PANEL, activeforeground=self.TEXT).pack(anchor="w", padx=20, pady=3)
-        buttons = ttk.Frame(dialog, style="Panel.TFrame")
-        buttons.pack(fill="x", padx=20, pady=(14, 18))
-        def confirm() -> None:
-            selected = displays if choice.get() == "all" else [d for d in displays if str(d.display_id) == choice.get()]
-            dialog.destroy()
-            callback(selected)
-        ttk.Button(buttons, text="取消", command=dialog.destroy).pack(side="right")
-        ttk.Button(buttons, text="确定", style="Accent.TButton", command=confirm).pack(side="right", padx=(0, 8))
+            name = build_output_name(safe, display.display_id, stamp, ".png", all_screens)
+            (output_dir / name).write_bytes(self.runtime.screenshot(serial, display.display_id))
+        return str(output_dir), len(displays)
 
     def toggle_recording(self) -> None:
         serial = self._selected_serial()
@@ -624,24 +851,28 @@ class AndroidMirrorApp(tk.Tk):
         if group and not group.finalizing:
             self.stop_recording(serial, group)
             return
-        self._load_displays(serial, "recording_displays")
+        if serial in self.display_cache:
+            self._begin_recording(serial, self.display_cache[serial])
+        else:
+            self._load_displays(serial, "recording_displays")
 
     def _begin_recording(self, serial: str, displays: list[Display]) -> None:
-        safe = re.sub(r'[<>:"/\\|?*]', "_", self.devices[serial].display_name).strip() or "android-device"
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        all_screens = len(displays) > 1
-        target = filedialog.askdirectory(parent=self, title="选择全部屏幕录屏保存目录") if all_screens else filedialog.asksaveasfilename(
-            parent=self, title="保存设备录屏", initialfile=f"{safe}-display-{displays[0].display_id}-{stamp}.mp4",
-            defaultextension=".mp4", filetypes=(("MP4 视频", "*.mp4"), ("所有文件", "*.*")))
-        if not target:
+        self._populate_display_combo(displays)
+        selected = self._resolve_displays(displays)
+        if not selected:
+            self._show_error(MirrorError("没有可用显示屏"))
             return
-        if all_screens:
-            Path(target).mkdir(parents=True, exist_ok=True)
+        safe = safe_device_name(self.devices[serial])
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        all_screens = len(selected) > 1
+        output_dir = self._save_dir()
+        output_dir.mkdir(parents=True, exist_ok=True)
         jobs: list[RecordingJob] = []
         try:
-            for display in displays:
-                remote = f"/sdcard/AndroidMirror-{datetime.now():%Y%m%d%H%M%S}-{serial.replace(':', '_')}-{display.display_id}.mp4"
-                local = str(Path(target) / f"{safe}-display-{display.display_id}-{stamp}.mp4") if all_screens else target
+            for display in selected:
+                remote = f"/sdcard/AndroidMirror-{stamp}-{serial.replace(':', '_')}-{display.display_id}.mp4"
+                name = build_output_name(safe, display.display_id, stamp, ".mp4", all_screens)
+                local = str(output_dir / name)
                 process = self.runtime.start_recording(serial, remote, display_id=display.display_id)
                 jobs.append(RecordingJob(process, remote, local, display.display_id))
         except Exception as exc:
@@ -724,12 +955,20 @@ class AndroidMirrorApp(tk.Tk):
                     serial = self._selected_serial()
                     if serial:
                         self.display_cache[serial] = payload  # type: ignore[assignment]
+                        self._populate_display_combo(payload)  # type: ignore[arg-type]
                         self._begin_screenshot(serial, payload)  # type: ignore[arg-type]
                 elif name == "recording_displays":
                     serial = self._selected_serial()
                     if serial:
                         self.display_cache[serial] = payload  # type: ignore[assignment]
-                        self._choose_displays(serial, payload, lambda selected, s=serial: self._begin_recording(s, selected))  # type: ignore[arg-type]
+                        self._populate_display_combo(payload)  # type: ignore[arg-type]
+                        self._begin_recording(serial, payload)  # type: ignore[arg-type]
+                elif name == "display_options":
+                    serial, displays = payload  # type: ignore[misc]
+                    self._display_loading.discard(serial)
+                    if serial == self._selected_serial() and displays:
+                        self.display_cache[serial] = displays
+                        self._populate_display_combo(displays)
                 elif name == "multi_displays":
                     self._open_multi_window(payload)  # type: ignore[arg-type]
                 elif name == "multi_frame":
@@ -781,6 +1020,7 @@ class AndroidMirrorApp(tk.Tk):
         self._sync_buttons()
 
     def _on_close(self) -> None:
+        self._persist_config()
         active_recordings = [job for job in self.recordings.values() if not job.finalizing]
         if active_recordings:
             messagebox.showinfo("录屏进行中", "请先点击“停止录屏”并等待文件保存完成，再退出程序。", parent=self)
