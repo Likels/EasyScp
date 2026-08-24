@@ -34,7 +34,7 @@ else:
 
 CONFIG_PATH = Path.home() / ".android_mirror_config.json"
 DEFAULT_SAVE_DIR = str(Path.home() / "AndroidMirror")
-DEFAULT_HOTKEY = "Ctrl+Shift+S"
+DEFAULT_HOTKEY = "Cmd+Shift+S" if sys.platform == "darwin" else "Ctrl+Shift+S"
 
 DEFAULT_CONFIG = {
     "screenshot_hotkey": DEFAULT_HOTKEY,
@@ -66,13 +66,27 @@ def save_config(config: dict) -> None:
         pass
 
 
-_MODIFIER_MAP = {
-    "ctrl": "Control", "control": "Control",
-    "shift": "Shift",
-    "alt": "Alt", "option": "Alt",
-    "meta": "Meta", "cmd": "Meta", "command": "Meta",
-    "win": "Super", "super": "Super",
-}
+def _modifier_map(platform: str) -> dict[str, str]:
+    """Token -> Tk bind modifier name for a given platform.
+
+    On macOS the Command key is the primary modifier and maps to Tk's
+    "Command" modifier (= Mod1); the "Meta" name never matches on Aqua
+    because macOS has no Meta key. Option maps to "Option" (= Mod2).
+    """
+    if platform == "darwin":
+        return {
+            "ctrl": "Control", "control": "Control",
+            "shift": "Shift",
+            "cmd": "Command", "command": "Command", "meta": "Command",
+            "option": "Option", "alt": "Option",
+        }
+    return {
+        "ctrl": "Control", "control": "Control",
+        "shift": "Shift",
+        "alt": "Alt", "option": "Alt",
+        "meta": "Meta", "cmd": "Meta", "command": "Meta",
+        "win": "Super", "super": "Super",
+    }
 
 _SPECIAL_KEYS = {
     "space": "space",
@@ -95,14 +109,30 @@ _MODIFIER_KEYSYMS = {
     "Caps_Lock", "Num_Lock", "Scroll_Lock",
 }
 
-# Tk event.state modifier bitmasks.
+# Tk event.state modifier bitmasks (Tk bind(3tk), tkMacOSXKeyEvent.c).
 _SHIFT_MASK = 0x0001
 _CONTROL_MASK = 0x0004
-_ALT_MASK = 0x0008
-_SUPER_MASK = 0x0040
 
-# Platform-friendly label for the Super/Win/Cmd modifier.
-_SUPER_LABEL = {"win32": "Win", "darwin": "Cmd"}.get(sys.platform, "Super")
+
+@dataclass(frozen=True)
+class _ModifierSpec:
+    """Mask + display label for a platform's primary/secondary modifier keys."""
+    primary_mask: int
+    primary_label: str
+    secondary_mask: int
+    secondary_label: str
+
+
+def _modifier_spec(platform: str) -> _ModifierSpec:
+    """Return the event.state masks/labels for a platform's extra modifiers.
+
+    macOS Aqua maps Command to Mod1 (0x0008) and Option to Mod2 (0x0010),
+    while X11/Windows use Mod1 (0x0008) for Alt and Mod4 (0x0040) for the
+    Super/Win key.
+    """
+    if platform == "darwin":
+        return _ModifierSpec(0x0008, "Cmd", 0x0010, "Option")
+    return _ModifierSpec(0x0040, "Win" if platform == "win32" else "Super", 0x0008, "Alt")
 
 # Keysym -> human-readable display name (kept round-trippable through normalize_hotkey).
 _KEYSYM_DISPLAY = {
@@ -148,8 +178,9 @@ def normalize_key(key: str) -> str:
     return key
 
 
-def normalize_hotkey(text: str) -> str:
+def normalize_hotkey(text: str, platform: str | None = None) -> str:
     """Convert a human-readable hotkey like 'Ctrl+Shift+S' to a Tk bind sequence."""
+    platform = platform or sys.platform
     text = (text or "").strip()
     if not text:
         return ""
@@ -157,9 +188,10 @@ def normalize_hotkey(text: str) -> str:
     if not parts:
         return ""
     key = parts[-1]
+    modifier_map = _modifier_map(platform)
     modifiers: list[str] = []
     for modifier in parts[:-1]:
-        normalized = _MODIFIER_MAP.get(modifier.lower())
+        normalized = modifier_map.get(modifier.lower())
         if normalized and normalized not in modifiers:
             modifiers.append(normalized)
     return "<" + "-".join([*modifiers, normalize_key(key)]) + ">"
@@ -176,23 +208,35 @@ def _keysym_to_display(keysym: str, shifted: bool = False) -> str:
     return _KEYSYM_DISPLAY.get(keysym, keysym)
 
 
-def hotkey_from_event(state: int, keysym: str) -> str:
+def hotkey_from_event(state: int, keysym: str, platform: str | None = None) -> str:
     """Convert a Tk KeyPress event into a human-readable hotkey like 'Ctrl+Shift+S'.
 
     Returns an empty string when the event is a bare modifier key (Shift alone, etc.)
     or otherwise unusable, so callers can keep waiting for a real key.
     """
+    platform = platform or sys.platform
     if not keysym or keysym in _MODIFIER_KEYSYMS:
         return ""
+    spec = _modifier_spec(platform)
     modifiers: list[str] = []
-    if state & _CONTROL_MASK:
-        modifiers.append("Ctrl")
-    if state & _SHIFT_MASK:
-        modifiers.append("Shift")
-    if state & _ALT_MASK:
-        modifiers.append("Alt")
-    if state & _SUPER_MASK:
-        modifiers.append(_SUPER_LABEL)
+    if platform == "darwin":
+        if state & spec.primary_mask:
+            modifiers.append(spec.primary_label)
+        if state & _CONTROL_MASK:
+            modifiers.append("Ctrl")
+        if state & _SHIFT_MASK:
+            modifiers.append("Shift")
+        if state & spec.secondary_mask:
+            modifiers.append(spec.secondary_label)
+    else:
+        if state & _CONTROL_MASK:
+            modifiers.append("Ctrl")
+        if state & _SHIFT_MASK:
+            modifiers.append("Shift")
+        if state & spec.secondary_mask:
+            modifiers.append(spec.secondary_label)
+        if state & spec.primary_mask:
+            modifiers.append(spec.primary_label)
     key = _keysym_to_display(keysym, shifted=bool(state & _SHIFT_MASK))
     if not key:
         return ""
@@ -495,7 +539,7 @@ class AndroidMirrorApp(tk.Tk):
         body = ttk.Frame(dialog, padding=(32, 26))
         body.pack(fill="both", expand=True)
         ttk.Label(body, text="请按下想要的快捷键组合", style="Title.TLabel").pack()
-        ttk.Label(body, text="例如 Ctrl+Shift+S，按 Esc 取消", style="Muted.TLabel").pack(pady=(6, 0))
+        ttk.Label(body, text=f"例如 {DEFAULT_HOTKEY}，按 Esc 取消", style="Muted.TLabel").pack(pady=(6, 0))
         dialog.update_idletasks()
         x = self.winfo_rootx() + (self.winfo_width() - dialog.winfo_width()) // 2
         y = self.winfo_rooty() + (self.winfo_height() - dialog.winfo_height()) // 2

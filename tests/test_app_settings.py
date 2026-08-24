@@ -62,7 +62,7 @@ class HotkeyEventConversionTests(unittest.TestCase):
         self.assertEqual("Alt+P", app.hotkey_from_event(self._ALT, "p"))
 
     def test_super_key_uses_platform_label(self) -> None:
-        self.assertEqual(app._SUPER_LABEL + "+X", app.hotkey_from_event(self._SUPER, "x"))
+        self.assertEqual("Super+X", app.hotkey_from_event(self._SUPER, "x"))
 
     def test_escape_key(self) -> None:
         self.assertEqual("Esc", app.hotkey_from_event(0, "Escape"))
@@ -80,6 +80,32 @@ class HotkeyEventConversionTests(unittest.TestCase):
             text = app.hotkey_from_event(state, keysym)
             self.assertTrue(text)
             self.assertTrue(app.normalize_hotkey(text).startswith("<"), text)
+
+
+class MacHotkeyTests(unittest.TestCase):
+    """macOS modifier handling: Command=Mod1 (0x0008), Option=Mod2 (0x0010)."""
+
+    def test_normalize_cmd_shift_s(self) -> None:
+        self.assertEqual("<Command-Shift-s>", app.normalize_hotkey("Cmd+Shift+S", platform="darwin"))
+
+    def test_normalize_cmd_option(self) -> None:
+        self.assertEqual("<Command-Option-p>", app.normalize_hotkey("Cmd+Option+P", platform="darwin"))
+
+    def test_cmd_shift_event(self) -> None:
+        self.assertEqual("Cmd+Shift+S", app.hotkey_from_event(0x0008 | 0x0001, "S", platform="darwin"))
+
+    def test_cmd_event(self) -> None:
+        self.assertEqual("Cmd+X", app.hotkey_from_event(0x0008, "x", platform="darwin"))
+
+    def test_option_event(self) -> None:
+        self.assertEqual("Option+P", app.hotkey_from_event(0x0010, "p", platform="darwin"))
+
+    def test_control_still_ctrl_on_mac(self) -> None:
+        self.assertEqual("Ctrl+S", app.hotkey_from_event(0x0004, "s", platform="darwin"))
+
+    def test_default_hotkey_round_trips(self) -> None:
+        text = "Cmd+Shift+S"
+        self.assertTrue(app.normalize_hotkey(text, platform="darwin").startswith("<"), text)
 
 
 class ConfigTests(unittest.TestCase):
