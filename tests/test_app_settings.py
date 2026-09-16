@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 import app
 from app import AndroidMirrorApp
-from mirror_core import Device, Display
+from mirror_core import Device, Display, MirrorError
 
 
 class HotkeyNormalizationTests(unittest.TestCase):
@@ -296,6 +296,79 @@ class BeginRecordingTests(unittest.TestCase):
         self.assertIn("display-0", names[0])
         self.assertIn("display-130", names[1])
         self.assertTrue(all(name.endswith(".mp4") for name in names))
+
+    def test_default_display_records_without_display_flag(self) -> None:
+        app_obj = self._make_app()
+        main = Display(129, "main", 1920, 720, logical_id=0)
+        app_obj._resolve_displays = Mock(return_value=[main])
+        with tempfile.TemporaryDirectory() as tmp:
+            app_obj.save_dir_var.get.return_value = tmp
+            app_obj._begin_recording("d1", [main])
+
+        app_obj.runtime.start_recording.assert_called_once()
+        self.assertIsNone(app_obj.runtime.start_recording.call_args.kwargs["display_id"])
+        # No capability probe is needed for the default display.
+        app_obj.runtime.screenrecord_supports_display_id.assert_not_called()
+
+    def test_secondary_display_skipped_when_flag_unsupported(self) -> None:
+        app_obj = self._make_app()
+        app_obj.runtime.screenrecord_supports_display_id.return_value = False
+        main = Display(129, "main", 1920, 720, logical_id=0)
+        cluster = Display(130, "cluster", 1920, 720)
+        app_obj._resolve_displays = Mock(return_value=[main, cluster])
+        with tempfile.TemporaryDirectory() as tmp:
+            app_obj.save_dir_var.get.return_value = tmp
+            app_obj._begin_recording("d1", [main, cluster])
+
+        app_obj.runtime.start_recording.assert_called_once()
+        self.assertIsNone(app_obj.runtime.start_recording.call_args.kwargs["display_id"])
+        self.assertEqual(1, len(app_obj.recordings["d1"].jobs))
+        self.assertEqual(129, app_obj.recordings["d1"].jobs[0].display_id)
+
+    def test_only_secondary_without_support_reports_error(self) -> None:
+        app_obj = self._make_app()
+        app_obj.runtime.screenrecord_supports_display_id.return_value = False
+        main = Display(129, "main", 1920, 720, logical_id=0)
+        cluster = Display(130, "cluster", 1920, 720)
+        app_obj._resolve_displays = Mock(return_value=[cluster])
+        with tempfile.TemporaryDirectory() as tmp:
+            app_obj.save_dir_var.get.return_value = tmp
+            app_obj._begin_recording("d1", [main, cluster])
+
+        app_obj.runtime.start_recording.assert_not_called()
+        self.assertNotIn("d1", app_obj.recordings)
+        app_obj._show_error.assert_called_once()
+
+    def test_finalize_keeps_successful_jobs_and_reports_failures(self) -> None:
+        app_obj = self._make_app()
+        app_obj.runtime.stop_recording = Mock()
+        app_obj.runtime.process_output = Mock(return_value="")
+        app_obj.runtime.remove_remote_file = Mock()
+        good = app.RecordingJob(Mock(), "/sdcard/good.mp4", "/tmp/good.mp4", 0)
+        bad = app.RecordingJob(Mock(), "/sdcard/bad.mp4", "/tmp/bad.mp4", 130)
+        app_obj.runtime.pull_recording = Mock(
+            side_effect=[None, MirrorError("设备上没有生成录屏文件")]
+        )
+        serial, saved, failures = app_obj._finalize_recording(
+            "d1", app.RecordingGroup([good, bad])
+        )
+        self.assertEqual("d1", serial)
+        self.assertEqual(["/tmp/good.mp4"], saved)
+        self.assertTrue(any("130" in item for item in failures))
+        self.assertEqual(2, app_obj.runtime.remove_remote_file.call_count)
+
+
+class PrimaryDisplayTests(unittest.TestCase):
+    def test_prefers_viewport_zero(self) -> None:
+        displays = [Display(129, "main", 100, 100, logical_id=0), Display(130, "cluster", 100, 100)]
+        self.assertEqual(129, app.primary_display(displays).display_id)
+
+    def test_falls_back_to_first_display(self) -> None:
+        displays = [Display(10, "a", 1, 1), Display(20, "b", 1, 1)]
+        self.assertEqual(10, app.primary_display(displays).display_id)
+
+    def test_empty_list(self) -> None:
+        self.assertIsNone(app.primary_display([]))
 
 
 if __name__ == "__main__":

@@ -273,6 +273,20 @@ def build_output_name(
     return f"{safe_name}-{stamp}{suffix}"
 
 
+def primary_display(displays: list[Display]) -> Display | None:
+    """Return the device's default/internal display.
+
+    screenrecord records that display when called without --display-id, which
+    is the only form older Android builds understand.
+    """
+    if not displays:
+        return None
+    for display in displays:
+        if display.logical_id == 0:
+            return display
+    return displays[0]
+
+
 @dataclass
 class RecordingJob:
     process: subprocess.Popen[bytes]
@@ -763,93 +777,6 @@ class AndroidMirrorApp(tk.Tk):
             return
         self._run_thread(lambda: self.runtime.keyevent(serial, keycode), "key_sent")
 
-    def capture_screenshot(self) -> None:
-        serial = self._selected_serial()
-        device = self.devices.get(serial or "")
-        if not serial or not device or device.state != "device":
-            self.status_var.set("请选择一台可用设备")
-            return
-        safe_name = re.sub(r'[<>:"/\\|?*]', "_", device.display_name).strip() or "android-device"
-        default_name = f"{safe_name}-{datetime.now():%Y%m%d-%H%M%S}.png"
-        target = filedialog.asksaveasfilename(
-            parent=self,
-            title="保存设备截图",
-            initialfile=default_name,
-            defaultextension=".png",
-            filetypes=(("PNG 图片", "*.png"), ("所有文件", "*.*")),
-        )
-        if not target:
-            return
-        self.status_var.set("正在获取设备截图...")
-        self.screenshot_button.configure(state="disabled")
-        self._run_thread(lambda: self._save_screenshot(serial, target), "screenshot_saved")
-
-    def _save_screenshot(self, serial: str, target: str) -> str:
-        image_data = self.runtime.screenshot(serial)
-        Path(target).write_bytes(image_data)
-        return target
-
-    def toggle_recording(self) -> None:
-        serial = self._selected_serial()
-        device = self.devices.get(serial or "")
-        if not serial or not device or device.state != "device":
-            self.status_var.set("请选择一台可用设备")
-            return
-        job = self.recordings.get(serial)
-        if job and not job.finalizing:
-            self.stop_recording(serial, job)
-            return
-        safe_name = re.sub(r'[<>:"/\\|?*]', "_", device.display_name).strip() or "android-device"
-        default_name = f"{safe_name}-recording-{datetime.now():%Y%m%d-%H%M%S}.mp4"
-        target = filedialog.asksaveasfilename(
-            parent=self,
-            title="保存设备录屏",
-            initialfile=default_name,
-            defaultextension=".mp4",
-            filetypes=(("MP4 视频", "*.mp4"), ("所有文件", "*.*")),
-        )
-        if not target:
-            return
-        remote_path = f"/sdcard/AndroidMirror-{datetime.now():%Y%m%d%H%M%S}-{serial.replace(':', '_')}.mp4"
-        try:
-            process = self.runtime.start_recording(serial, remote_path)
-        except Exception as exc:
-            self._show_error(exc)
-            return
-        self.recordings[serial] = RecordingJob(process, remote_path, target)
-        self.status_var.set("正在录屏，点击“停止录屏”后保存 MP4...")
-        self._sync_buttons()
-
-    def stop_recording(self, serial: str, job: RecordingJob) -> None:
-        if job.finalizing:
-            return
-        job.finalizing = True
-        self.status_var.set("正在停止录屏并传回 MP4...")
-        self._sync_buttons()
-        self._run_thread(lambda: self._finalize_recording(serial, job), "recording_saved")
-
-    def _finalize_recording(self, serial: str, job: RecordingJob) -> tuple[str, str]:
-        try:
-            self.runtime.stop_recording(serial)
-            try:
-                job.process.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                job.process.kill()
-                job.process.wait(timeout=5)
-            self.runtime.pull_recording(serial, job.remote_path, Path(job.target_path))
-            return serial, job.target_path
-        finally:
-            try:
-                self.runtime.remove_remote_file(serial, job.remote_path)
-            except MirrorError:
-                pass
-
-    def _poll_recordings(self) -> None:
-        for serial, job in list(self.recordings.items()):
-            if job.process.poll() is not None and not job.finalizing:
-                self.stop_recording(serial, job)
-        self.after(1000, self._poll_recordings)
-
     # Multi-display, screenshot, and grouped recording workflows.
     def _load_displays(self, serial: str, event_name: str) -> None:
         self.status_var.set("正在读取车机显示屏列表...")
@@ -1020,18 +947,35 @@ class AndroidMirrorApp(tk.Tk):
         if not selected:
             self._show_error(MirrorError("没有可用显示屏"))
             return
+        default_display = primary_display(displays)
+        default_id = default_display.display_id if default_display else None
+        # The default display is recorded without --display-id, which every
+        # screenrecord understands. Only probe (and use) the flag when a
+        # secondary display was requested.
+        needs_display_flag = any(display.display_id != default_id for display in selected)
+        display_flag_supported = False
+        if needs_display_flag:
+            try:
+                display_flag_supported = self.runtime.screenrecord_supports_display_id(serial)
+            except Exception:
+                display_flag_supported = False
         safe = safe_device_name(self.devices[serial])
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         all_screens = len(selected) > 1
         output_dir = self._save_dir()
         output_dir.mkdir(parents=True, exist_ok=True)
         jobs: list[RecordingJob] = []
+        skipped: list[int] = []
         try:
             for display in selected:
+                record_display_id = None if display.display_id == default_id else display.display_id
+                if record_display_id is not None and not display_flag_supported:
+                    skipped.append(display.display_id)
+                    continue
                 remote = f"/sdcard/AndroidMirror-{stamp}-{serial.replace(':', '_')}-{display.display_id}.mp4"
                 name = build_output_name(safe, display.display_id, stamp, ".mp4", all_screens)
                 local = str(output_dir / name)
-                process = self.runtime.start_recording(serial, remote, display_id=display.display_id)
+                process = self.runtime.start_recording(serial, remote, display_id=record_display_id)
                 jobs.append(RecordingJob(process, remote, local, display.display_id))
         except Exception as exc:
             try:
@@ -1045,8 +989,21 @@ class AndroidMirrorApp(tk.Tk):
                     pass
             self._show_error(exc)
             return
+        if not jobs:
+            self._show_error(
+                MirrorError(
+                    "当前设备的 Android 版本不支持多屏录屏（screenrecord --display-id），"
+                    "请只勾选主屏后再录制"
+                )
+            )
+            return
         self.recordings[serial] = RecordingGroup(jobs)
-        self.status_var.set(f"正在录制 {len(jobs)} 个屏幕，点击“停止录屏”后保存 MP4...")
+        if skipped:
+            self.status_var.set(
+                f"正在录制 {len(jobs)} 个屏幕（屏幕 {', '.join(map(str, skipped))} 不支持录制，已跳过）..."
+            )
+        else:
+            self.status_var.set(f"正在录制 {len(jobs)} 个屏幕，点击“停止录屏”后保存 MP4...")
         self._sync_buttons()
 
     def stop_recording(self, serial: str, group: RecordingGroup) -> None:
@@ -1057,25 +1014,44 @@ class AndroidMirrorApp(tk.Tk):
         self._sync_buttons()
         self._run_thread(lambda: self._finalize_recording(serial, group), "recording_saved")
 
-    def _finalize_recording(self, serial: str, group: RecordingGroup) -> tuple[str, list[str]]:
+    def _finalize_recording(
+        self, serial: str, group: RecordingGroup
+    ) -> tuple[str, list[str], list[str]]:
+        """Stop the recorders, pull what succeeded and report per-screen failures.
+
+        Never raises: the result (including failures) travels through the event
+        queue so the finished group is always cleared and never finalized twice.
+        """
         saved: list[str] = []
+        failures: list[str] = []
         try:
             self.runtime.stop_recording(serial)
-            for job in group.jobs:
-                try:
-                    job.process.wait(timeout=8)
-                except subprocess.TimeoutExpired:
-                    job.process.kill()
-                    job.process.wait(timeout=5)
-                self.runtime.pull_recording(serial, job.remote_path, Path(job.target_path))
+        except MirrorError as exc:
+            failures.append(f"停止录屏失败：{exc}")
+        for job in group.jobs:
+            try:
+                job.process.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                job.process.kill()
+                job.process.wait(timeout=5)
+            try:
+                self.runtime.pull_recording(
+                    serial,
+                    job.remote_path,
+                    Path(job.target_path),
+                    self.runtime.process_output(job.process),
+                )
                 saved.append(job.target_path)
-            return serial, saved
-        finally:
-            for job in group.jobs:
-                try:
-                    self.runtime.remove_remote_file(serial, job.remote_path)
-                except MirrorError:
-                    pass
+            except MirrorError as exc:
+                failures.append(f"屏幕 {job.display_id}：{exc}")
+            except Exception as exc:  # defensive: a single bad job must not abort the rest
+                failures.append(f"屏幕 {job.display_id}：{exc}")
+        for job in group.jobs:
+            try:
+                self.runtime.remove_remote_file(serial, job.remote_path)
+            except MirrorError:
+                pass
+        return serial, saved, failures
 
     def _poll_recordings(self) -> None:
         for serial, group in list(self.recordings.items()):
@@ -1144,13 +1120,18 @@ class AndroidMirrorApp(tk.Tk):
                         self.display_processes.pop(key, None)
                 elif name == "key_sent":
                     pass
-                elif name == "screenshot_saved":
-                    self.status_var.set(f"截图已保存：{payload}")
-                    self._sync_buttons()
                 elif name == "recording_saved":
-                    serial, target = payload  # type: ignore[misc]
+                    serial, saved, failures = payload  # type: ignore[misc]
                     self.recordings.pop(str(serial), None)
-                    self.status_var.set(f"录屏已保存：{target}")
+                    if failures:
+                        note = "；".join(failures)
+                        if saved:
+                            note = f"已保存 {'；'.join(saved)}，但部分屏幕录制失败：{note}"
+                        self._show_error(MirrorError(note))
+                    elif not saved:
+                        self._show_error(MirrorError("录屏失败：没有生成任何视频文件"))
+                    else:
+                        self.status_var.set(f"录屏已保存：{'；'.join(saved)}")
                     self._sync_buttons()
                 elif name == "process_exit":
                     serial, process, return_code = payload  # type: ignore[misc]
@@ -1171,8 +1152,12 @@ class AndroidMirrorApp(tk.Tk):
 
     def _show_error(self, error: object) -> None:
         message = str(error) or error.__class__.__name__
-        for job in self.recordings.values():
-            job.finalizing = False
+        # A finalized recording must not be re-armed for finalization: the
+        # remote file has already been removed, which used to surface a
+        # misleading "adb: failed to stat remote object" dialog.
+        for serial, group in list(self.recordings.items()):
+            if group.finalizing:
+                self.recordings.pop(serial, None)
         self.status_var.set(message)
         messagebox.showerror("Android Mirror", message, parent=self)
         self._sync_buttons()

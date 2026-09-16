@@ -129,6 +129,8 @@ class ScrcpyRuntime:
         self.tools_dir = self.base_dir / "tools"
         self.scrcpy_name = "scrcpy.exe" if os.name == "nt" else "scrcpy"
         self.adb_name = "adb.exe" if os.name == "nt" else "adb"
+        # Per-device cache for screenrecord capability probes.
+        self._screenrecord_display_flag: dict[str, bool] = {}
 
     def find_scrcpy(self) -> Path | None:
         candidates = sorted(
@@ -414,13 +416,78 @@ class ScrcpyRuntime:
         if display_id is not None:
             command.extend(["--display-id", str(display_id)])
         command.append(remote_path)
+        # Keep stderr so a failed recorder can be reported instead of only
+        # surfacing a confusing "adb pull: failed to stat remote object".
         return subprocess.Popen(
             command,
             cwd=adb.parent,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             creationflags=CREATE_NO_WINDOW,
         )
+
+    def screenrecord_supports_display_id(self, serial: str) -> bool:
+        """Return True when the device's screenrecord understands --display-id.
+
+        Android 10+ exposes the flag, but many car head units still run older
+        builds where passing it makes screenrecord exit without creating the
+        output file. The answer is cached per device.
+        """
+        cached = self._screenrecord_display_flag.get(serial)
+        if cached is not None:
+            return cached
+        supported = False
+        adb = self.find_adb()
+        if adb:
+            try:
+                result = subprocess.run(
+                    [str(adb), "-s", serial, "shell", "screenrecord", "--help"],
+                    cwd=adb.parent,
+                    capture_output=True,
+                    timeout=15,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                output = (result.stdout or b"") + (result.stderr or b"")
+                supported = b"display-id" in output
+            except Exception:
+                supported = False
+        self._screenrecord_display_flag[serial] = supported
+        return supported
+
+    @staticmethod
+    def process_output(process: subprocess.Popen[bytes]) -> str:
+        """Read whatever the recorder wrote to stderr, tolerating a closed pipe."""
+        stream = getattr(process, "stderr", None)
+        if stream is None:
+            return ""
+        try:
+            data = stream.read()
+        except Exception:
+            return ""
+        if isinstance(data, bytes):
+            return data.decode("utf-8", errors="replace").strip()
+        return (data or "").strip()
+
+    def remote_file_exists(self, serial: str, remote_path: str) -> bool:
+        adb = self.find_adb()
+        if not adb:
+            return False
+        try:
+            result = subprocess.run(
+                [str(adb), "-s", serial, "shell", "ls", remote_path],
+                cwd=adb.parent,
+                capture_output=True,
+                timeout=15,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except Exception:
+            return False
+        output = ((result.stdout or b"") + (result.stderr or b"")).decode(
+            "utf-8", errors="replace"
+        ).lower()
+        if "no such file" in output or "not found" in output:
+            return False
+        return result.returncode == 0
 
     def stop_recording(self, serial: str) -> None:
         result = self.run_adb(["-s", serial, "shell", "pkill", "-INT", "screenrecord"], timeout=15)
@@ -429,7 +496,13 @@ class ScrcpyRuntime:
         if result.returncode not in (0, 1):
             raise MirrorError(result.stderr.strip() or "停止录屏失败")
 
-    def pull_recording(self, serial: str, remote_path: str, local_path: Path) -> None:
+    def pull_recording(
+        self,
+        serial: str,
+        remote_path: str,
+        local_path: Path,
+        recorder_output: str = "",
+    ) -> None:
         adb = self.find_adb()
         if not adb:
             raise MirrorError("ADB 尚未安装")
@@ -441,6 +514,12 @@ class ScrcpyRuntime:
             creationflags=CREATE_NO_WINDOW,
         )
         if result.returncode != 0 or not local_path.exists():
+            if not self.remote_file_exists(serial, remote_path):
+                detail = (recorder_output or "").strip()
+                message = "设备上没有生成录屏文件，screenrecord 可能未能开始录制"
+                if detail:
+                    message += f"（设备返回：{detail}）"
+                raise MirrorError(message)
             error = result.stderr.decode("utf-8", errors="replace").strip()
             raise MirrorError(error or "录屏文件传回电脑失败")
 

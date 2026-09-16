@@ -1,9 +1,16 @@
+import subprocess
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from mirror_core import MirrorOptions, ScrcpyRuntime, build_scrcpy_command, parse_adb_devices
+from mirror_core import (
+    MirrorError,
+    MirrorOptions,
+    ScrcpyRuntime,
+    build_scrcpy_command,
+    parse_adb_devices,
+)
 
 
 class DeviceParsingTests(unittest.TestCase):
@@ -87,6 +94,55 @@ class CommandTests(unittest.TestCase):
             ],
             args,
         )
+
+
+class RecordingCapabilityTests(unittest.TestCase):
+    @patch("mirror_core.subprocess.run")
+    @patch.object(ScrcpyRuntime, "find_adb", return_value=Path("adb.exe"))
+    def test_detects_and_caches_display_id_support(self, _find_adb, run) -> None:
+        run.return_value = SimpleNamespace(
+            returncode=0,
+            stdout=b"Usage: screenrecord [--display-id ID] <filename>",
+            stderr=b"",
+        )
+        runtime = ScrcpyRuntime(Path("."))
+        self.assertTrue(runtime.screenrecord_supports_display_id("d1"))
+        self.assertTrue(runtime.screenrecord_supports_display_id("d1"))
+        self.assertEqual(1, run.call_count)
+
+    @patch("mirror_core.subprocess.run")
+    @patch.object(ScrcpyRuntime, "find_adb", return_value=Path("adb.exe"))
+    def test_reports_unsupported_display_id(self, _find_adb, run) -> None:
+        run.return_value = SimpleNamespace(
+            returncode=1,
+            stdout=b"",
+            stderr=b"Usage: screenrecord [options] <filename>",
+        )
+        self.assertFalse(ScrcpyRuntime(Path(".")).screenrecord_supports_display_id("d1"))
+
+    @patch("mirror_core.subprocess.Popen")
+    @patch.object(ScrcpyRuntime, "find_adb", return_value=Path("adb.exe"))
+    def test_recording_captures_stderr(self, _find_adb, popen) -> None:
+        ScrcpyRuntime(Path(".")).start_recording("d1", "/sdcard/a.mp4")
+        self.assertEqual(subprocess.PIPE, popen.call_args.kwargs["stderr"])
+
+    @patch.object(ScrcpyRuntime, "remote_file_exists", return_value=False)
+    @patch("mirror_core.subprocess.run")
+    @patch.object(ScrcpyRuntime, "find_adb", return_value=Path("adb.exe"))
+    def test_pull_missing_file_reports_recorder_output(
+        self, _find_adb, run, _exists
+    ) -> None:
+        run.return_value = SimpleNamespace(
+            returncode=1,
+            stdout=b"",
+            stderr=b"adb: error: failed to stat remote object '/sdcard/x.mp4': No such file or directory",
+        )
+        with self.assertRaises(MirrorError) as ctx:
+            ScrcpyRuntime(Path(".")).pull_recording(
+                "d1", "/sdcard/x.mp4", Path("x.mp4"), "Unable to get display token"
+            )
+        self.assertIn("screenrecord", str(ctx.exception))
+        self.assertIn("Unable to get display token", str(ctx.exception))
 
 
 class PlatformAssetSpecTests(unittest.TestCase):
