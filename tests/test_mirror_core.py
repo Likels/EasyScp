@@ -90,7 +90,7 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(
             [
                 "adb.exe", "-s", "device-1", "shell", "screenrecord",
-                "--bit-rate", "8M", "--time-limit", "1800", "/sdcard/test-recording.mp4",
+                "--bit-rate", "8M", "--time-limit", "180", "/sdcard/test-recording.mp4",
             ],
             args,
         )
@@ -125,6 +125,22 @@ class RecordingCapabilityTests(unittest.TestCase):
     def test_recording_captures_stderr(self, _find_adb, popen) -> None:
         ScrcpyRuntime(Path(".")).start_recording("d1", "/sdcard/a.mp4")
         self.assertEqual(subprocess.PIPE, popen.call_args.kwargs["stderr"])
+
+    @patch("mirror_core.subprocess.Popen")
+    @patch.object(ScrcpyRuntime, "find_adb", return_value=Path("adb.exe"))
+    def test_clamps_time_limit_into_the_range_screenrecord_accepts(self, _find_adb, popen) -> None:
+        # screenrecord exits with "Time limit Ns outside acceptable range [1,180]"
+        # and never creates the file when the limit is out of range.
+        ScrcpyRuntime(Path(".")).start_recording(
+            "d1", "/sdcard/a.mp4", time_limit=1800, display_id=130
+        )
+        args = popen.call_args.args[0]
+        self.assertEqual("180", args[args.index("--time-limit") + 1])
+        self.assertEqual(["--display-id", "130"], args[-3:-1])
+
+        ScrcpyRuntime(Path(".")).start_recording("d1", "/sdcard/a.mp4", time_limit=0)
+        args = popen.call_args.args[0]
+        self.assertEqual("1", args[args.index("--time-limit") + 1])
 
     @patch.object(ScrcpyRuntime, "remote_file_exists", return_value=False)
     @patch("mirror_core.subprocess.run")

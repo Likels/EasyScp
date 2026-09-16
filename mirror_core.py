@@ -19,6 +19,13 @@ from typing import Callable, Iterable
 GITHUB_LATEST_RELEASE = "https://api.github.com/repos/Genymobile/scrcpy/releases/latest"
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
+# Android's built-in screenrecord only accepts --time-limit inside [1, 180].
+# Anything outside that range makes it exit immediately with
+# "Time limit Ns outside acceptable range [1,180]" and it never creates the
+# output file, which then only shows up as "failed to stat remote object"
+# when the recording is pulled.
+SCREENRECORD_MAX_TIME_LIMIT = 180
+
 
 def platform_machine() -> str:
     machine = platform.machine().lower()
@@ -393,7 +400,7 @@ class ScrcpyRuntime:
         serial: str,
         remote_path: str,
         bit_rate: str = "8M",
-        time_limit: int = 1800,
+        time_limit: int = SCREENRECORD_MAX_TIME_LIMIT,
         display_id: int | None = None,
     ) -> subprocess.Popen[bytes]:
         """Start Android's built-in screen recorder on the device."""
@@ -402,6 +409,7 @@ class ScrcpyRuntime:
         adb = self.find_adb()
         if not adb:
             raise MirrorError("ADB 尚未安装")
+        time_limit = max(1, min(int(time_limit), SCREENRECORD_MAX_TIME_LIMIT))
         command = [
                 str(adb),
                 "-s",
